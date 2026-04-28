@@ -10,7 +10,8 @@
 # Output of go coverage
 *.out
 coverage.html
-
+bench.txt
+ 
 # Dependency directories
 vendor/
 

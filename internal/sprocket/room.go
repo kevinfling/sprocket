@@ -1,7 +1,6 @@
 package sprocket
 
 import (
-	"hash/fnv"
 	"sync"
 	"sync/atomic"
 )
@@ -37,9 +36,7 @@ func newRoom(name string, engine *Engine, numShards int) *Room {
 }
 
 func (r *Room) shardFor(id string) *roomShard {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(id))
-	return r.shards[h.Sum32()%uint32(len(r.shards))]
+	return r.shards[fnv32a(id)%uint32(len(r.shards))]
 }
 
 // Join adds a session to the room. Returns false if the room is closed.
@@ -91,13 +88,25 @@ func (r *Room) broadcast(data []byte, mt MessageType) {
 	if r.closed.Load() {
 		return
 	}
+
+	var recipients []*Session
 	for _, sh := range r.shards {
 		sh.mu.RLock()
 		for _, s := range sh.sessions {
-			_ = s.writeMessage(mt, data, 0)
+			recipients = append(recipients, s)
 		}
 		sh.mu.RUnlock()
 	}
+	if len(recipients) == 0 {
+		return
+	}
+
+	msg := AcquireMessage()
+	msg.InitShared(data, mt, int32(len(recipients)))
+	for _, s := range recipients {
+		s.writeSharedNoSignal(msg)
+	}
+	r.engine.wakeWorkers()
 }
 
 // Members returns a snapshot of current room members.

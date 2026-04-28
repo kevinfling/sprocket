@@ -5,10 +5,10 @@ import (
 )
 
 // GinKeys is the default key used to store the sprocket Engine in gin.Context.
-const GinContextEngineKey = "github.com/sprocket/sprocket.engine"
+const GinContextEngineKey = "github.com/kevinfling/sprocket.engine"
 
 // GinContextSessionKey is the key used to store the current Session in gin.Context.
-const GinContextSessionKey = "github.com/sprocket/sprocket.session"
+const GinContextSessionKey = "github.com/kevinfling/sprocket.session"
 
 // GinHandler returns a gin.HandlerFunc that upgrades requests to WebSocket.
 // It automatically binds the Engine into the gin context for access by middleware.

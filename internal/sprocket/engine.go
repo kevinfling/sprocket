@@ -43,6 +43,9 @@ type Engine struct {
 	// writePumpSignal is used by sessions to signal their write pump.
 	// Using a single channel with multiple workers reduces goroutine overhead.
 	writePumpSignal chan *Session
+	// numWorkers is the size of the write worker pool, used to bound
+	// the number of wake signals sent during a broadcast.
+	numWorkers int
 	// stopWritePump signals the write worker pool to exit.
 	stopWritePump chan struct{}
 
@@ -71,20 +74,21 @@ func New(opts ...Option) *Engine {
 		trans = core.DefaultTransport()
 	}
 
-	e := &Engine{
-		config:          cfg,
-		transport:       trans,
-		hub:             newHub(cfg.HubShards),
-		writePumpSignal: make(chan *Session, cfg.MessageBufferSize*4),
-		stopWritePump:   make(chan struct{}),
-		shutdownDone:    make(chan struct{}),
-		rooms:           make(map[string]*Room),
-	}
-	// Start write worker pool.
 	numWorkers := cfg.HubShards
 	if numWorkers < 4 {
 		numWorkers = 4
 	}
+	e := &Engine{
+		config:          cfg,
+		transport:       trans,
+		writePumpSignal: make(chan *Session, cfg.MessageBufferSize*4),
+		numWorkers:      numWorkers,
+		stopWritePump:   make(chan struct{}),
+		shutdownDone:    make(chan struct{}),
+		rooms:           make(map[string]*Room),
+	}
+	e.hub = newHub(cfg.HubShards, e)
+	// Start write worker pool.
 	for i := 0; i < numWorkers; i++ {
 		go e.writeWorker()
 	}
@@ -252,6 +256,21 @@ func (e *Engine) Close() error {
 	return nil
 }
 
+// wakeWorkers sends up to numWorkers signals into writePumpSignal using a
+// sentinel nil value. Workers treat nil as a no-op probe that causes them to
+// drain whatever is already queued via the periodic ticker path.
+// This lets broadcast callers issue one wake per worker instead of one per session.
+func (e *Engine) wakeWorkers() {
+	// Send at most numWorkers signals; stop early if channel is full.
+	for i := 0; i < e.numWorkers; i++ {
+		select {
+		case e.writePumpSignal <- nil:
+		default:
+			return
+		}
+	}
+}
+
 // writeWorker processes write signals from sessions.
 // Each worker handles a batch of sessions to amortize scheduling cost.
 func (e *Engine) writeWorker() {
@@ -262,13 +281,17 @@ func (e *Engine) writeWorker() {
 		case <-e.stopWritePump:
 			return
 		case s := <-e.writePumpSignal:
-			e.flushSession(s)
+			if s != nil {
+				e.flushSession(s)
+			}
 			// Drain additional signals for this worker to batch process.
 		drain:
 			for i := 0; i < e.config.BroadcastBatchSize; i++ {
 				select {
 				case s2 := <-e.writePumpSignal:
-					e.flushSession(s2)
+					if s2 != nil {
+						e.flushSession(s2)
+					}
 				default:
 					break drain
 				}

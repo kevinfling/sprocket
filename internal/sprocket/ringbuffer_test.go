@@ -31,6 +31,7 @@ func TestRingBufferEnqueueDequeue(t *testing.T) {
 	}
 	ReleaseMessage(ent.msg)
 
+
 	if rb.length() != 3 {
 		t.Fatalf("expected length 3, got %d", rb.length())
 	}

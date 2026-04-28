@@ -165,6 +165,48 @@ func (s *Session) writeMessage(mt MessageType, data []byte, deadline time.Durati
 	return nil
 }
 
+// writeShared enqueues a pre-built shared Message and signals the write pump.
+// The caller has already set m.refs to include this recipient.
+// If the queue is full the ref is decremented and false is returned.
+func (s *Session) writeShared(m *Message) bool {
+	if s.state.Load() != sessionStateOpen {
+		ReleaseMessage(m)
+		return false
+	}
+	if !s.writeQueue.enqueueShared(m, 0) {
+		ReleaseMessage(m)
+		if s.engine.errorHandler != nil {
+			s.engine.errorHandler(s, ErrMessageBufferFull)
+		}
+		return false
+	}
+	if s.writeSignal.CompareAndSwap(0, 1) {
+		select {
+		case s.engine.writePumpSignal <- s:
+		default:
+		}
+	}
+	return true
+}
+
+// writeSharedNoSignal enqueues a shared Message without touching the channel.
+// Used by broadcast paths that will call engine.wakeWorkers once after all enqueues.
+func (s *Session) writeSharedNoSignal(m *Message) bool {
+	if s.state.Load() != sessionStateOpen {
+		ReleaseMessage(m)
+		return false
+	}
+	if !s.writeQueue.enqueueShared(m, 0) {
+		ReleaseMessage(m)
+		if s.engine.errorHandler != nil {
+			s.engine.errorHandler(s, ErrMessageBufferFull)
+		}
+		return false
+	}
+	s.writeSignal.Store(1)
+	return true
+}
+
 // Close gracefully closes the session by enqueueing a close message.
 func (s *Session) Close() error {
 	if !s.state.CompareAndSwap(sessionStateOpen, sessionStateClosing) {

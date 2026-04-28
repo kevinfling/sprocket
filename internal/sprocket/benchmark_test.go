@@ -18,7 +18,7 @@ func BenchmarkEngineBroadcast(b *testing.B) {
 
 // BenchmarkHubSnapshot measures the cost of snapshotting sessions.
 func BenchmarkHubSnapshot(b *testing.B) {
-	h := newHub(32)
+	h := newHub(32, nil)
 	for i := 0; i < 10000; i++ {
 		h.register(&Session{ID: string(rune('a'+i%26)) + string(rune(i))})
 	}
@@ -30,7 +30,7 @@ func BenchmarkHubSnapshot(b *testing.B) {
 
 // BenchmarkHubIterate measures iteration overhead.
 func BenchmarkHubIterate(b *testing.B) {
-	h := newHub(32)
+	h := newHub(32, nil)
 	for i := 0; i < 10000; i++ {
 		h.register(&Session{ID: string(rune('a'+i%26)) + string(rune(i))})
 	}
@@ -133,7 +133,7 @@ func BenchmarkAcquireReleaseBuffer(b *testing.B) {
 
 // BenchmarkShardedHubRegister measures hub registration throughput.
 func BenchmarkShardedHubRegister(b *testing.B) {
-	h := newHub(64)
+	h := newHub(64, nil)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		s := &Session{ID: string(rune('a' + i%26))}

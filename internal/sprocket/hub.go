@@ -1,40 +1,42 @@
 package sprocket
 
 import (
-	"hash/fnv"
 	"sync"
 	"sync/atomic"
 )
 
 // hub manages all active sessions using sharding to reduce lock contention.
 type hub struct {
+	engine *Engine
 	shards []*hubShard
 	closed atomic.Bool
 	count  atomic.Int64
 }
 
+// hubShard stores sessions in a flat slice for cache-friendly iteration,
+// with a map index for O(1) lookup and deletion.
 type hubShard struct {
-	mu       sync.RWMutex
-	sessions map[string]*Session
+	mu      sync.RWMutex
+	slice   []*Session        // contiguous for fast scan
+	index   map[string]int    // session ID → position in slice
 }
 
-func newHub(numShards int) *hub {
+func newHub(numShards int, engine *Engine) *hub {
 	if numShards <= 0 {
 		numShards = DefaultHubShards
 	}
 	h := &hub{
+		engine: engine,
 		shards: make([]*hubShard, numShards),
 	}
 	for i := 0; i < numShards; i++ {
-		h.shards[i] = &hubShard{sessions: make(map[string]*Session)}
+		h.shards[i] = &hubShard{index: make(map[string]int)}
 	}
 	return h
 }
 
 func (h *hub) shardFor(id string) *hubShard {
-	hh := fnv.New32a()
-	_, _ = hh.Write([]byte(id))
-	return h.shards[hh.Sum32()%uint32(len(h.shards))]
+	return h.shards[fnv32a(id)%uint32(len(h.shards))]
 }
 
 func (h *hub) register(s *Session) {
@@ -43,7 +45,10 @@ func (h *hub) register(s *Session) {
 	}
 	sh := h.shardFor(s.ID)
 	sh.mu.Lock()
-	sh.sessions[s.ID] = s
+	if _, exists := sh.index[s.ID]; !exists {
+		sh.index[s.ID] = len(sh.slice)
+		sh.slice = append(sh.slice, s)
+	}
 	sh.mu.Unlock()
 	h.count.Add(1)
 }
@@ -51,7 +56,17 @@ func (h *hub) register(s *Session) {
 func (h *hub) unregister(s *Session) {
 	sh := h.shardFor(s.ID)
 	sh.mu.Lock()
-	delete(sh.sessions, s.ID)
+	if i, ok := sh.index[s.ID]; ok {
+		last := len(sh.slice) - 1
+		if i != last {
+			// Swap with tail and update the displaced session's index entry.
+			sh.slice[i] = sh.slice[last]
+			sh.index[sh.slice[i].ID] = i
+		}
+		sh.slice[last] = nil // release pointer for GC
+		sh.slice = sh.slice[:last]
+		delete(sh.index, s.ID)
+	}
 	sh.mu.Unlock()
 	h.count.Add(-1)
 }
@@ -59,7 +74,11 @@ func (h *hub) unregister(s *Session) {
 func (h *hub) session(id string) (*Session, bool) {
 	sh := h.shardFor(id)
 	sh.mu.RLock()
-	s, ok := sh.sessions[id]
+	i, ok := sh.index[id]
+	var s *Session
+	if ok {
+		s = sh.slice[i]
+	}
 	sh.mu.RUnlock()
 	return s, ok
 }
@@ -75,9 +94,7 @@ func (h *hub) close() {
 	var all []*Session
 	for _, sh := range h.shards {
 		sh.mu.RLock()
-		for _, s := range sh.sessions {
-			all = append(all, s)
-		}
+		all = append(all, sh.slice...)
 		sh.mu.RUnlock()
 	}
 	for _, s := range all {
@@ -94,7 +111,7 @@ func (h *hub) broadcast(msg *Message, filter func(*Session) bool) {
 	}
 	for _, sh := range h.shards {
 		sh.mu.RLock()
-		for _, s := range sh.sessions {
+		for _, s := range sh.slice {
 			if filter != nil && !filter(s) {
 				continue
 			}
@@ -104,22 +121,33 @@ func (h *hub) broadcast(msg *Message, filter func(*Session) bool) {
 	}
 }
 
-// broadcastBytes sends raw bytes to all sessions matching the filter.
-// This variant avoids Message allocation by encoding once and writing raw.
+// broadcastBytes sends raw bytes to all sessions matching the filter using a
+// single pooled Message shared across all recipients.
 func (h *hub) broadcastBytes(data []byte, mt MessageType, filter func(*Session) bool) {
 	if h.closed.Load() {
 		return
 	}
+
+	var recipients []*Session
 	for _, sh := range h.shards {
 		sh.mu.RLock()
-		for _, s := range sh.sessions {
-			if filter != nil && !filter(s) {
-				continue
+		for _, s := range sh.slice {
+			if filter == nil || filter(s) {
+				recipients = append(recipients, s)
 			}
-			_ = s.writeMessage(mt, data, 0)
 		}
 		sh.mu.RUnlock()
 	}
+	if len(recipients) == 0 {
+		return
+	}
+
+	msg := AcquireMessage()
+	msg.InitShared(data, mt, int32(len(recipients)))
+	for _, s := range recipients {
+		s.writeSharedNoSignal(msg)
+	}
+	h.engine.wakeWorkers()
 }
 
 // iterate calls fn for every session. If fn returns false, iteration stops.
@@ -129,7 +157,7 @@ func (h *hub) iterate(fn func(*Session) bool) {
 	}
 	for _, sh := range h.shards {
 		sh.mu.RLock()
-		for _, s := range sh.sessions {
+		for _, s := range sh.slice {
 			if !fn(s) {
 				sh.mu.RUnlock()
 				return
@@ -140,14 +168,11 @@ func (h *hub) iterate(fn func(*Session) bool) {
 }
 
 // snapshot returns a slice of all current sessions.
-// Use sparingly; it allocates and holds locks across all shards.
 func (h *hub) snapshot() []*Session {
 	all := make([]*Session, 0, h.count.Load())
 	for _, sh := range h.shards {
 		sh.mu.RLock()
-		for _, s := range sh.sessions {
-			all = append(all, s)
-		}
+		all = append(all, sh.slice...)
 		sh.mu.RUnlock()
 	}
 	return all
@@ -158,7 +183,7 @@ func (h *hub) snapshotFiltered(filter func(*Session) bool) []*Session {
 	var out []*Session
 	for _, sh := range h.shards {
 		sh.mu.RLock()
-		for _, s := range sh.sessions {
+		for _, s := range sh.slice {
 			if filter(s) {
 				out = append(out, s)
 			}

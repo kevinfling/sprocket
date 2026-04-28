@@ -7,7 +7,7 @@ import (
 )
 
 func TestHubRegisterUnregister(t *testing.T) {
-	h := newHub(4)
+	h := newHub(4, nil)
 	s := &Session{ID: "s1"}
 	h.register(s)
 	if h.count.Load() != 1 {
@@ -24,7 +24,7 @@ func TestHubRegisterUnregister(t *testing.T) {
 }
 
 func TestHubBroadcast(t *testing.T) {
-	h := newHub(4)
+	h := newHub(4, nil)
 	var received atomic.Int32
 
 	// Create mock sessions that can receive writes.
@@ -45,7 +45,7 @@ func TestHubBroadcast(t *testing.T) {
 }
 
 func TestHubSnapshot(t *testing.T) {
-	h := newHub(4)
+	h := newHub(4, nil)
 	for i := 0; i < 100; i++ {
 		h.register(&Session{ID: fmt.Sprintf("s%d", i)})
 	}
@@ -56,7 +56,7 @@ func TestHubSnapshot(t *testing.T) {
 }
 
 func TestHubIterate(t *testing.T) {
-	h := newHub(4)
+	h := newHub(4, nil)
 	h.register(&Session{ID: "a"})
 	h.register(&Session{ID: "b"})
 	count := 0
@@ -70,7 +70,7 @@ func TestHubIterate(t *testing.T) {
 }
 
 func TestHubClose(t *testing.T) {
-	h := newHub(4)
+	h := newHub(4, nil)
 	h.register(&Session{ID: "x"})
 	h.close()
 	if !h.isClosed() {

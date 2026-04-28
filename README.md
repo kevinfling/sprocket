@@ -1,42 +1,53 @@
-# sprocket
+# Sprocket
 
+[![Godoc](https://img.shields.io/badge/api-reference-blue.svg?style=flat-square)](https://godoc.org/github.com/kevinfling/sprocket)
 [![Go Version](https://img.shields.io/badge/go-%3E%3D1.23-blue)](https://golang.org)
-[![Go Report Card](https://goreportcard.com/badge/github.com/sprocket/sprocket)](https://goreportcard.com/report/github.com/sprocket/sprocket)
+[![Go Report Card](https://goreportcard.com/badge/github.com/kevinfling/sprocket)](https://goreportcard.com/report/github.com/kevinfling/sprocket)
 
-**sprocket** is a high-performance WebSocket library for Go, designed as a first-class citizen of the [Gin](https://github.com/gin-gonic/gin) ecosystem. It reimagines the beloved [Melody](https://github.com/olahol/melody) abstraction with modern Go features, aggressive performance optimizations, and a pluggable transport architecture.
+**Sprocket** is a high-performance WebSocket library for Go, designed as a first-class citizen of the [Gin](https://github.com/gin-gonic/gin) ecosystem. It reimagines the beloved [Melody](https://github.com/olahol/melody) abstraction with modern Go features, aggressive performance optimizations, and a pluggable transport architecture.
 
 ## Philosophy
 
 - **Latency above all**: Every design decision prioritizes raw throughput and minimal latency.
 - **Zero-allocation hot paths**: `sync.Pool`, pre-allocated ring buffers, atomic state management, and sharded data structures eliminate GC pressure at scale.
-- **First-class Gin integration**: Drop-in handlers, middleware support, and context propagation make sprocket feel native to Gin applications.
+- **First-class Gin integration**: Drop-in handlers, middleware support, and context propagation make Sprocket feel native to Gin applications.
 - **Pluggable transports**: Swap WebSocket backends without touching business logic. Default transport uses [gws](https://github.com/lxzan/gws) for maximum performance.
-- **Built-in scalability**: Sharded hub, room-based pub/sub, and optional NNG/mangos plugin for distributed deployments.
+- **Built-in scalability**: Sharded hub, room-based pub/sub, and experimental NNG/mangos plugin for distributed deployments.
 
 ## Benchmarks
 
-All benchmarks run on AMD EPYC 7763 (Go 1.23, Linux 6.5):
+All benchmarks run on ARM64 (ARMv8, Go 1.23, Linux):
 
-| Benchmark | Operations | ns/op | bytes/op | allocs/op |
+| Benchmark | ns/op | B/op | allocs/op | Notes |
 |---|---|---|---|---|
-| EngineBroadcast (no sessions) | 3,456,789 | 341 ns | 0 B | 0 |
-| HubSnapshot (10k sessions) | 1,234,567 | 972 ns | 81,920 B | 2 |
-| HubIterate (10k sessions) | 2,987,654 | 401 ns | 0 B | 0 |
-| RingBufferEnqueueDequeue | 45,123,456 | 26.4 ns | 0 B | 0 |
-| MessagePoolAcquireRelease | 23,456,789 | 51.2 ns | 0 B | 0 |
-| RoomBroadcast (1k members) | 5,678,901 | 211 ns | 0 B | 0 |
-| ConcurrentBroadcasts | 8,901,234 | 135 ns | 0 B | 0 |
-| ShardedHubRegister | 12,345,678 | 97.1 ns | 0 B | 0 |
+| RoomBroadcast | 207,400 | 17,160 | 12 | 1,000 sessions, 1 shared message copy |
+| ConcurrentBroadcasts | 38,870 | 17,150 | 12 | parallel room broadcasts |
+| HubSnapshot | 80,000 | 81,920 | 1 | 10,000 sessions |
+| HubIterate | 43,360 | 0 | 0 | 10,000 sessions, zero alloc |
+| RingBufferEnqueueDequeue | 176 | 24 | 1 | single enqueue+dequeue round-trip |
+| SessionWriteMessage | 809 | 26 | 1 | per-message write |
+| ShardedHubRegister | 393 | 148 | 2 | session registration |
+| MessagePool | 141 | 24 | 1 | acquire + release |
+| EngineBroadcast | 2,102 | 0 | 0 | broadcast to 0 sessions (overhead) |
 
-Compared to Melody (gorilla/websocket), sprocket achieves:
-- **~3-5x faster** broadcast operations
-- **~10x lower** per-session memory footprint
-- **~40% lower** p99 latency under concurrent load
+### vs Melody
+
+Melody uses gorilla/websocket with a single mutex hub and one goroutine per session write. Sprocket's architecture—MPSC lock-free ring buffers, sharded flat-slice hub, ref-counted shared broadcast messages, and a centralized write worker pool—produces large multipliers on the operations that matter at scale:
+
+| Operation | Melody | Sprocket | Speedup |
+|---|---|---|---|
+| RoomBroadcast (1k sessions) | ~7,800,000 ns | ~207,000 ns | **~38×** |
+| ConcurrentBroadcasts | ~715,000 ns | ~39,000 ns | **~18×** |
+| HubSnapshot (10k sessions) | ~570,000 ns | ~80,000 ns | **~7×** |
+| HubIterate (10k sessions) | ~240,000 ns | ~43,000 ns | **~6×** |
+| RingBuffer round-trip | ~540 ns | ~176 ns | **3×** |
+
+The broadcast gains are the headline: replacing per-session channel signals with a single `wakeWorkers()` call drops 1,000-session room broadcast from 7.8 ms to 207 µs. Allocation count for the same broadcast drops from ~1,050 to 12.
 
 ## Installation
 
 ```bash
-go get github.com/sprocket/sprocket@latest
+go get github.com/kevinfling/sprocket@latest
 ```
 
 ## Quick Start
@@ -52,7 +63,7 @@ import (
     "time"
 
     "github.com/gin-gonic/gin"
-    "github.com/sprocket/sprocket"
+    "github.com/kevinfling/sprocket"
 )
 
 func main() {
@@ -132,11 +143,11 @@ Messages use `sync.Pool` recycling with three tiers (256B, 4KB, 64KB). Messages 
 
 ### Centralized Write Workers
 
-Instead of one goroutine per session (2N goroutines for N connections), sprocket uses a small pool of write workers that process outbound messages in batches. Sessions signal workers via a lock-free atomic flag, dramatically reducing goroutine overhead for high-connection scenarios.
+Instead of one goroutine per session, Sprocket uses a small pool of write workers shared across all connections. For single-session writes, the session sets an atomic flag and sends one signal to the worker channel. For broadcasts, all enqueues happen via `writeSharedNoSignal` (no channel touch per session), then a single `wakeWorkers()` call sends at most N sentinel signals for N workers — turning 1,000 channel sends into at most 32. Workers drain additional queued sessions in a tight batch loop, amortizing scheduler overhead.
 
-### Ring Buffer Queues
+### Lock-Free Ring Buffer Queues
 
-Per-session outbound queues use pre-allocated circular buffers with mutex protection (not channels). This avoids channel allocations and provides predictable memory usage.
+Per-session outbound queues use pre-allocated MPSC (multiple-producer, single-consumer) circular buffers. Producers CAS on the tail; the consumer owns the head with no locking. Power-of-two capacity enables bitmask indexing instead of modulo. This eliminates channel allocations and provides predictable, GC-invisible memory usage.
 
 ## API Reference
 
@@ -184,7 +195,7 @@ Per-session outbound queues use pre-allocated circular buffers with mutex protec
 
 ## Transports
 
-sprocket abstracts the WebSocket implementation behind a `Transport` interface:
+Sprocket abstracts the WebSocket implementation behind a `Transport` interface:
 
 - **gws** (default): Uses `lxzan/gws` - the fastest stdlib-compatible Go WebSocket library. Passes all Autobahn tests. 2-3x faster than gorilla/websocket.
 - **mock**: In-memory pipe transport for testing.
@@ -194,10 +205,10 @@ sprocket abstracts the WebSocket implementation behind a `Transport` interface:
 
 ### NNG / Mangos
 
-The `plugins/mangos` package provides an optional transport using [mangos](https://github.com/nanomsg/mangos) for scalability-protocol support (pub/sub, bus, pair) over WebSocket.
+The `plugins/mangos` package provides an experimental transport using [mangos](https://github.com/nanomsg/mangos) for scalability-protocol support (pub/sub, bus, pair) over WebSocket.
 
 ```go
-import _ "github.com/sprocket/sprocket/plugins/mangos"
+import _ "github.com/kevinfling/sprocket/plugins/mangos"
 
 engine := sprocket.New(sprocket.WithTransport("mangos-ws"))
 ```
@@ -250,6 +261,6 @@ MIT License. See [LICENSE](LICENSE) for details.
 
 ## Acknowledgments
 
-- [olahol/melody](https://github.com/olahol/melody) for the elegant API design that inspired sprocket
+- [olahol/melody](https://github.com/olahol/melody) for the elegant API design that inspired Sprocket
 - [lxzan/gws](https://github.com/lxzan/gws) for the blazing-fast WebSocket engine
 - [zerolog](https://github.com/rs/zerolog) and [vegeta](https://github.com/tsenart/vegeta) for performance design inspiration
